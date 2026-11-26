@@ -100,28 +100,133 @@ class ProjectDetailView(generics.RetrieveUpdateDestroyAPIView):
     permission_classes = []
 
 
+
 # --------------------------------------------------
 # ATTENDANCE
 # --------------------------------------------------
 
-class AttendanceScanView(generics.CreateAPIView):
+def get_attendance_employee(request):
+    viewer = Employee.objects.filter(
+        user=request.user
+    ).first()
 
-    queryset = AttendanceEvent.objects.all()
-    serializer_class = AttendanceEventSerializer
-    permission_classes = []
+    is_superadmin = request.user.is_superuser
+
+    if not viewer and not is_superadmin:
+        return None, Response(
+            {'error': 'Employee profile not found'},
+            status=404
+        )
+
+    employee_id = request.query_params.get('employee')
+
+    # SUPER ADMIN AND HR
+    if is_superadmin or (
+        viewer and viewer.role in ['ADMIN', 'HR']
+    ):
+        if not employee_id:
+            return None, Response(
+                {'error': 'Employee ID is required'},
+                status=400
+            )
+
+    # TEAM LEAD AND EMPLOYEE
+    else:
+        if not employee_id:
+            employee_id = viewer.id
+        elif str(employee_id) != str(viewer.id):
+            if viewer.role != 'TEAM_LEAD':
+                return None, Response(
+                    {'error': 'You can only access your own attendance'},
+                    status=403
+                )
+
+    try:
+        employee = Employee.objects.get(id=employee_id)
+    except (Employee.DoesNotExist, ValueError, TypeError):
+        return None, Response(
+            {'error': 'Employee not found'},
+            status=404
+        )
+
+    # TEAM LEAD CAN ACCESS ONLY THEIR OWN TEAM
+    if viewer and viewer.role == 'TEAM_LEAD':
+        if (
+            employee.id != viewer.id
+            and employee.team_lead_id != viewer.id
+        ):
+            return None, Response(
+                {'error': 'You can only access your team attendance'},
+                status=403
+            )
+
+    return employee, None
+
+
+
+class AttendanceScanView(APIView):
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+
+        employee = Employee.objects.filter(
+            user=request.user
+        ).first()
+
+        if not employee:
+            return Response(
+                {'error': 'Employee profile not found'},
+                status=404
+            )
+
+        scan_type = request.data.get('scan_type')
+
+        if scan_type not in ['IN', 'OUT']:
+            return Response(
+                {'error': 'Scan type must be IN or OUT'},
+                status=400
+            )
+
+        last_event = AttendanceEvent.objects.filter(
+            employee=employee
+        ).order_by('-scanned_at', '-id').first()
+
+        expected_scan = 'IN'
+
+        if last_event and last_event.scan_type == 'IN':
+            expected_scan = 'OUT'
+
+        if scan_type != expected_scan:
+            return Response(
+                {
+                    'error': f'You must scan {expected_scan} next'
+                },
+                status=400
+            )
+
+        event = AttendanceEvent.objects.create(
+            employee=employee,
+            scan_type=scan_type
+        )
+
+        return Response(
+            AttendanceEventSerializer(event).data,
+            status=201
+        )
+
 
 
 class TodayAttendanceView(APIView):
 
-    permission_classes = []
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
 
-        employee_id = request.GET.get('employee')
+        employee, error = get_attendance_employee(request)
 
-        employee = Employee.objects.get(
-            id=employee_id
-        )
+        if error:
+            return error
 
         events = AttendanceEvent.objects.filter(
             employee=employee,
@@ -129,7 +234,6 @@ class TodayAttendanceView(APIView):
         ).order_by('scanned_at')
 
         total_work = timedelta()
-
         last_in = None
 
         for event in events:
@@ -138,18 +242,11 @@ class TodayAttendanceView(APIView):
                 last_in = event.scanned_at
 
             elif event.scan_type == 'OUT' and last_in:
-
-                total_work += (
-                    event.scanned_at - last_in
-                )
-
+                total_work += event.scanned_at - last_in
                 last_in = None
 
         if last_in:
-
-            total_work += (
-                timezone.now() - last_in
-            )
+            total_work += timezone.now() - last_in
 
         hours = round(
             total_work.total_seconds() / 3600,
@@ -170,36 +267,50 @@ class TodayAttendanceView(APIView):
 
 class MonthlyAttendanceView(APIView):
 
-    permission_classes = []
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
 
-        employee_id = request.GET.get(
-            'employee'
-        )
+        employee, error = get_attendance_employee(request)
 
-        month = int(
-            request.GET.get(
-                'month',
-                timezone.localdate().month
-            )
-        )
+        if error:
+            return error
 
-        year = int(
-            request.GET.get(
-                'year',
-                timezone.localdate().year
+        try:
+            month = int(
+                request.query_params.get(
+                    'month',
+                    timezone.localdate().month
+                )
             )
-        )
+
+            year = int(
+                request.query_params.get(
+                    'year',
+                    timezone.localdate().year
+                )
+            )
+
+        except (ValueError, TypeError):
+            return Response(
+                {'error': 'Invalid month or year'},
+                status=400
+            )
+
+        if month < 1 or month > 12 or year < 2000 or year > 2100:
+            return Response(
+                {'error': 'Invalid month or year'},
+                status=400
+            )
 
         events = AttendanceEvent.objects.filter(
-            employee_id=employee_id,
+            employee=employee,
             scanned_at__month=month,
             scanned_at__year=year
         ).order_by('scanned_at')
 
         return Response({
-            'employee_id': employee_id,
+            'employee_id': employee.id,
             'month': month,
             'year': year,
             'scan_count': events.count(),

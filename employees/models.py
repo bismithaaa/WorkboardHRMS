@@ -6,6 +6,7 @@ class Employee(models.Model):
 
     ROLE_CHOICES = [
         ('ADMIN', 'Super Admin'),
+        ('HR', 'HR'),
         ('TEAM_LEAD', 'Team Lead'),
         ('EMPLOYEE', 'Employee'),
     ]
